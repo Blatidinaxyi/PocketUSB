@@ -31,6 +31,12 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var activeBox: LinearLayout
     private lateinit var imageBox: LinearLayout
+    private lateinit var homeActive: TextView
+    private lateinit var diagnostics: LinearLayout
+    private lateinit var pages: List<ScrollView>
+    private val navItems = mutableListOf<TextView>()
+    private var selected = 0
+    private var checks: List<RootEngine.Check> = emptyList()
     private var busy=false
     private var resumed=false
     private var ready=false
@@ -42,27 +48,71 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.statusBarColor=bg; window.navigationBarColor=bg
-        val scroll=ScrollView(this); scroll.isFillViewport=true; scroll.setBackgroundColor(bg)
-        body=column(); body.setPadding(dp(18),dp(16),dp(18),dp(24)); scroll.addView(body); setContentView(scroll)
-        body.addView(text("PocketUSB",30,fg,true)); body.addView(text("Virtual USB Manager  •  0.1 alpha",13,muted))
-        val card=card(body); header=text("ROOT / MSD: не проверено",17,blue,true); card.addView(header)
-        storage=text("Хранилище: —",14,muted); card.addView(storage)
-        status=text("Разреши доступ к файлам и проверь ROOT.",13,muted); card.addView(status)
-        progress=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal); progress.max=100; progress.visibility=View.GONE; card.addView(progress)
-        button(card,"Обновить статус / ROOT") { refresh(true) }
-        button(card,"Разрешение на файлы") { permission() }
+        val root=column(); root.setBackgroundColor(bg)
+        val heading=column(); heading.setPadding(dp(20),dp(12),dp(20),dp(10))
+        heading.addView(text("PocketUSB",26,fg,true)); heading.addView(text("VIRTUAL USB  /  0.2 ALPHA",11,blue,true)); root.addView(heading)
+        progress=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal); progress.max=100; progress.visibility=View.GONE; root.addView(progress,LinearLayout.LayoutParams(-1,dp(4)))
+        status=text("Проверка устройства",12,muted); status.setPadding(dp(20),0,dp(20),dp(6)); root.addView(status)
+        val holder=FrameLayout(this); root.addView(holder,LinearLayout.LayoutParams(-1,0,1f))
+        val containers=(0..3).map { column().apply { setPadding(dp(18),dp(4),dp(18),dp(18)) } }
+        pages=containers.map { c -> ScrollView(this).apply { isFillViewport=true; addView(c); holder.addView(this,FrameLayout.LayoutParams(-1,-1)); visibility=View.GONE } }
+        body=containers[0]; val system=card(body)
+        header=text("ROOT / MSD: проверка",18,blue,true); system.addView(header)
+        storage=text("Хранилище: —",14,muted); system.addView(storage)
+        homeActive=text("Активные накопители: —",15,fg,true); system.addView(homeActive)
         section("Быстрые действия")
-        val actions=card(body)
-        button(actions,"＋  Создать обычную флешку") { createDialog(false) }
-        button(actions,"＋  Загрузочная флешка / Ventoy") { bootDialog() }
-        button(actions,"＋  Добавить ISO / IMG") { pick() }
-        button(actions,"Журнал и диагностика") { logDialog() }
-        section("Активные накопители")
-        activeBox=card(body); activeBox.addView(text("Статус не проверен",14,muted))
-        button(body,"Отключить все USB-накопители") { confirm("Отключение", "Сначала безопасно извлеки все флешки на компьютере. Иначе данные могут повредиться.") { change("Отключение всех") { emptyList() } } }
-        section("Мои образы")
-        imageBox=card(body)
-        body.addView(text("ISO для Windows подключай через подготовленный Ventoy. CD-ROM на некоторых ядрах ограничен примерно 2,2 ГБ.",13,muted))
+        tileRow(body,"＋","Создать USB",{createDialog(false)},"▣","Загрузочный USB",{bootDialog()})
+        tileRow(body,"↗","Импорт образа",{pick()},"◎","Диагностика",{showPage(3); runDiagnosis()})
+        button(body,"Обновить состояние") { refresh(true) }
+        if(!Environment.isExternalStorageManager()) button(body,"Разрешить доступ к файлам") { permission() }
+        body=containers[1]; section("Библиотека образов")
+        tileRow(body,"＋","Новый IMG",{createDialog(false)},"↗","Импорт ISO / IMG",{pick()})
+        imageBox=column(); body.addView(imageBox)
+        body=containers[2]; section("Подключённые USB")
+        activeBox=column(); body.addView(activeBox)
+        button(body,"Обновить состояние") { refresh(true) }
+        button(body,"Отключить все") { confirm("Отключение", "Сначала безопасно извлеки все флешки на компьютере.") { change("Отключение всех") { emptyList() } } }
+        body=containers[3]; section("Совместимость устройства")
+        diagnostics=column(); body.addView(diagnostics)
+        diagnostics.addView(text("Запусти проверку совместимости.",14,muted))
+        tileRow(body,"◎","Проверить",{runDiagnosis()},"↻","Запустить MSD",{repair(false)})
+        button(body,"Восстановить политику MSD") { confirm("Восстановление MSD", "Запустить штатный sepatch MSD для текущего сеанса ROOT, только если отсутствует контекст msd_daemon. SELinux останется Enforcing. Извлеки флешки на ПК перед операцией. Изменение системной политики имеет риск несовместимости.") { repair(true) } }
+        button(body,"Журнал операций") { logDialog() }
+        val nav=LinearLayout(this); nav.orientation=LinearLayout.HORIZONTAL; nav.setPadding(dp(8),dp(6),dp(8),dp(8)); nav.setBackgroundColor(panel)
+        listOf("⌂\nГлавная","▤\nОбразы","▣\nUSB","◎\nПроверка").forEachIndexed { i,label ->
+            val t=text(label,13,muted,true); t.gravity=android.view.Gravity.CENTER; t.minHeight=dp(56)
+            t.setOnClickListener { showPage(i); if(i==3 && checks.isEmpty() && !busy) runDiagnosis() }; nav.addView(t,LinearLayout.LayoutParams(0,-2,1f)); navItems.add(t)
+        }; root.addView(nav); setContentView(root); showPage(0)
+    }
+    private fun showPage(i:Int) {
+        selected=i; pages.forEachIndexed { j,p -> p.visibility=if(i==j) View.VISIBLE else View.GONE }
+        navItems.forEachIndexed { j,t -> t.setTextColor(if(i==j) blue else muted); t.background=if(i==j) rounded(Color.rgb(38,53,78),14) else null }
+    }
+    private fun rounded(color:Int,radius:Int=16)=GradientDrawable().apply { setColor(color); cornerRadius=dp(radius).toFloat() }
+    private fun tileRow(parent:LinearLayout,aIcon:String,aLabel:String,aAction:()->Unit,bIcon:String,bLabel:String,bAction:()->Unit) {
+        val row=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL }
+        fun tile(icon:String,label:String,action:()->Unit) {
+            val c=column(); c.background=rounded(panel); c.setPadding(dp(14),dp(12),dp(12),dp(12)); c.minimumHeight=dp(96)
+            c.addView(text(icon,24,blue,true)); c.addView(text(label,14,fg,true)); c.setOnClickListener { if(!busy) action() else toast("Операция выполняется") }
+            row.addView(c,LinearLayout.LayoutParams(0,-1,1f).apply { setMargins(dp(3),dp(4),dp(3),dp(4)) })
+        }; tile(aIcon,aLabel,aAction); tile(bIcon,bLabel,bAction); parent.addView(row,LinearLayout.LayoutParams(-1,-2))
+    }
+    private fun runDiagnosis() {
+        task("Диагностика") {
+            val result=RootEngine.diagnose(abi)
+            runOnUiThread { if(!isDestroyed) { checks=result; diagnostics.removeAllViews(); for(item in result) {
+                val c=card(diagnostics); c.addView(text((when(item.state){"ok"->"✓  "; "error"->"×  "; else->"!  "})+item.name,15,if(item.state=="ok") green else if(item.state=="error") Color.rgb(255,131,145) else Color.rgb(242,194,106),true)); c.addView(text(item.detail,13,muted))
+            } } }
+        }
+    }
+    private fun repair(policy:Boolean) {
+        task("Восстановление MSD") {
+            val script=assets.open("msd-recover.sh").bufferedReader().use { it.readText() }
+            val result=RootEngine.run("set -- "+(if(policy) "--repair-policy" else "--start-only")+"\n"+script,90)
+            runOnUiThread { log(result.output) }
+            check(result.code==0) { result.output.ifBlank { "Сервис не запущен" } }
+            runOnUiThread { handler.postDelayed({ refresh(true) },300) }
+        }
     }
     override fun onResume() { super.onResume(); resumed=true; handler.removeCallbacks(ticker); refresh(!ready); handler.postDelayed(ticker,5000) }
     override fun onPause() { resumed=false; handler.removeCallbacks(ticker); super.onPause() }
@@ -72,7 +122,11 @@ class MainActivity : Activity() {
     private fun column()=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
     private fun card(parent:LinearLayout)=column().also { c -> c.background=GradientDrawable().apply { setColor(panel); cornerRadius=dp(16).toFloat() }; c.setPadding(dp(14),dp(12),dp(14),dp(12)); parent.addView(c,LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(10); bottomMargin=dp(6) }) }
     private fun section(s:String) { body.addView(text(s,20,fg,true).apply { setPadding(0,dp(14),0,0) }) }
-    private fun button(parent:LinearLayout,label:String,action:()->Unit) { parent.addView(Button(this).apply { text=label; isAllCaps=false; setTextColor(blue); textSize=15f; minHeight=dp(48); setOnClickListener { if(busy) toast("Дождись завершения текущей операции") else action() } },LinearLayout.LayoutParams(-1,-2)) }
+    private fun button(parent:LinearLayout,label:String,action:()->Unit) {
+        val t=text(label,14,blue,true); t.gravity=android.view.Gravity.CENTER; t.minHeight=dp(48); t.background=rounded(Color.rgb(34,48,70),12)
+        t.setPadding(dp(12),dp(9),dp(12),dp(9)); t.setOnClickListener { if(busy) toast("Операция выполняется") else action() }
+        parent.addView(t,LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(8); bottomMargin=dp(3) })
+    }
     private fun toast(s:String)=Toast.makeText(this,s,Toast.LENGTH_LONG).show()
     private fun permission() { if(Environment.isExternalStorageManager()) { toast("Доступ уже есть"); refresh(true); return }; runCatching { startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,Uri.parse("package:$packageName"))) }.onFailure { startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) } }
     private fun hasFiles():Boolean { if(!Environment.isExternalStorageManager()) { permission(); return false }; return true }
@@ -82,7 +136,7 @@ class MainActivity : Activity() {
         if(busy || isDestroyed) return
         setBusy(true,label)
         worker.execute { try { work(); runOnUiThread { if(!isDestroyed) { setBusy(false); if(label!="Проверка состояния") status.text="Готово: $label"; if(reportError) log(label) } } }
-            catch(e:Exception) { runOnUiThread { if(!isDestroyed) { setBusy(false); status.text=e.message ?: e.toString(); log("ОШИБКА: ${status.text}"); if(reportError) toast(status.text.toString()) } } } }
+            catch(e:Exception) { runOnUiThread { if(!isDestroyed) { setBusy(false); status.text="Операция не выполнена · см. журнал"; log("ОШИБКА: ${e.message ?: e}"); if(reportError) toast((e.message ?: e.toString()).take(200)) } } } }
     }
     private fun safePath(f:File):File { val c=f.canonicalFile; require(c.path.startsWith(shared.path+File.separator) && c.isFile && c.extension.lowercase(Locale.ROOT) in listOf("iso","img")) { "Разрешены только обычные ISO/IMG во внутренней общей памяти" }; return c }
     private fun fmt(n:Long):String = if(n>=Fat32.GIB) String.format(Locale.US,"%.2f ГиБ",n.toDouble()/Fat32.GIB) else String.format(Locale.US,"%.1f МиБ",n.toDouble()/1048576)
@@ -102,7 +156,8 @@ class MainActivity : Activity() {
                 header.text=if(ready) "ROOT доступен  •  MSD работает" else if(root.getOrDefault(false)) "ROOT доступен  •  MSD недоступен" else "ROOT недоступен"
                 header.setTextColor(if(ready) green else blue)
                 storage.text="Свободно ${fmt(space.availableBytes)} из ${fmt(space.totalBytes)}"
-                status.text=if(!ready) state.exceptionOrNull()?.message ?: "MSD недоступен" else if(!Environment.isExternalStorageManager()) "Разреши доступ к общей памяти" else "Подключено образов: ${devices.size}"
+                homeActive.text=if(ready) "Активные накопители: ${devices.size}" else "Активные накопители: неизвестно"
+                status.text=if(!ready) "USB-сервис недоступен · открой Проверку" else if(!Environment.isExternalStorageManager()) "Разреши доступ к общей памяти" else "Подключено образов: ${devices.size}"
                 render(fs,state.exceptionOrNull()?.message)
                 if(!ready && explicit) log("Диагностика: ${state.exceptionOrNull()?.message}")
             }
@@ -110,14 +165,14 @@ class MainActivity : Activity() {
     }
     private fun render(files:List<File>, error:String?=null) {
         activeBox.removeAllViews(); imageBox.removeAllViews()
-        if(!ready) activeBox.addView(text(error ?: "Состояние неизвестно",14,muted))
+        if(!ready) activeBox.addView(text("Состояние неизвестно · открой Проверку",14,muted))
         else if(devices.isEmpty()) activeBox.addView(text("Нет подключённых накопителей",14,muted))
         for(d in devices) {
             val f=File(d.path); val c=card(activeBox); c.addView(text(f.name,17,green,true)); c.addView(text("${d.mode} · ${if(f.isFile) fmt(f.length()) else "размер недоступен"}",14,muted)); c.addView(text(d.path,12,muted))
             button(c,"Отключить") { confirm("Отключить ${f.name}?","Сначала безопасно извлеки все активные флешки на ПК: MSD может переподключить остальные устройства.") { change("Отключение") { list -> list.filterNot { same(it.path,d.path) } } } }
         }
         if(files.isEmpty()) imageBox.addView(text(if(Environment.isExternalStorageManager()) "Нет образов. Создай или добавь ISO/IMG." else "Нужен доступ к общей памяти.",14,muted))
-        for(f in files) { val c=card(imageBox); c.addView(text(f.name,17,fg,true)); val a=devices.firstOrNull { same(it.path,f.path) }; c.addView(text("${fmt(f.length())} · ${a?.mode ?: "не подключён"}",14,if(a!=null) green else muted)); c.addView(text(f.path,12,muted)); if(a==null && ready) button(c,"Подключить") { modeDialog(f) }; if(a==null && ready) button(c,"SHA-256") { hash(f) } }
+        for(f in files) { val c=card(imageBox); c.addView(text(f.name,17,fg,true)); val a=devices.firstOrNull { same(it.path,f.path) }; c.addView(text("${fmt(f.length())} · ${a?.mode ?: if(ready) "не подключён" else "статус неизвестен"}",14,if(a!=null) green else muted)); c.addView(text(f.path,12,muted)); if(a==null && ready) { val row=LinearLayout(this); c.addView(row); val left=column(); val right=column(); row.addView(left,LinearLayout.LayoutParams(0,-2,1f)); row.addView(right,LinearLayout.LayoutParams(0,-2,1f)); button(left,"Подключить") { modeDialog(f) }; button(right,"SHA-256") { hash(f) } } }
     }
     private fun same(a:String,b:String)=runCatching { RootEngine.canonical(a)==RootEngine.canonical(b) }.getOrDefault(a==b)
     private fun change(label:String, transform:(List<RootEngine.Device>)->List<RootEngine.Device>) {
