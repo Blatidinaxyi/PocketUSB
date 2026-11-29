@@ -1,0 +1,21 @@
+# Local toolchains and generated files
+.gradle/
+.kotlin/
+.tools/
+**/build/
+native/target/
+app/src/main/jniLibs/
+local.properties
+
+# Editor settings
+.idea/
+*.iml
+
+# Local logs, packages and signing configuration
+*.log
+*.apk
+*.aab
+*.zip
+*.jks
+*.keystore
+keystore.properties
