@@ -1,0 +1,6 @@
+<resources>
+    <style name="PocketSheetMotion">
+        <item name="android:windowEnterAnimation">@anim/pocket_sheet_enter</item>
+        <item name="android:windowExitAnimation">@anim/pocket_sheet_exit</item>
+    </style>
+</resources>
