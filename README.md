@@ -21,9 +21,9 @@ USB-движок использует код [MSD 2.7](https://github.com/chenxi
     <th>Диагностика</th>
   </tr>
   <tr>
-    <td><img src="docs/screenshots/home.png" width="230" alt="Главный экран с кнопками обычной и загрузочной флешки"></td>
+    <td><img src="docs/screenshots/home-0.8-alpha.png" width="230" alt="Главный экран с кнопками обычной и загрузочной флешки"></td>
     <td><img src="docs/screenshots/bootable.png" width="230" alt="Экран загрузочной флешки с выбранным ISO и определённым способом подготовки"></td>
-    <td><img src="docs/screenshots/diagnostics.png" width="230" alt="Проверка root, USB и доступа к файлам"></td>
+    <td><img src="docs/screenshots/diagnostics-0.8-alpha.png" width="230" alt="Проверка root, USB и доступа к файлам"></td>
   </tr>
 </table>
 
