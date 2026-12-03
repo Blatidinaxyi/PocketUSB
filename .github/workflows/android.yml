@@ -19,25 +19,41 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+      - name: Test Windows media creation on Linux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y genisoimage wimtools
+          rustup update stable
+          python3 native/media/build.py --host
+          cargo +stable test --lib --locked --manifest-path native/Cargo.toml --features media-native
+          cargo +stable build --locked --manifest-path native/Cargo.toml --features media-native --bin pocketusb-windows
+          python3 tests/windows-media-smoke.py native/target/debug/pocketusb-windows
       - name: Build embedded USB engine
         run: |
-          rustup update stable
           rustup target add --toolchain stable aarch64-linux-android armv7-linux-androideabi
-          ndk_bin="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          ndk="$ANDROID_HOME/ndk/27.2.12479018"
+          ndk_bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          python3 native/media/build.py --ndk "$ndk"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndk_bin/aarch64-linux-android26-clang"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
           export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$ndk_bin/armv7a-linux-androideabi26-clang"
-          cargo +stable build --locked --manifest-path native/Cargo.toml --release --target aarch64-linux-android --target armv7-linux-androideabi
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+          cargo +stable build --locked --manifest-path native/Cargo.toml --release --features media-native --target aarch64-linux-android --target armv7-linux-androideabi
           mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a
           cp native/target/aarch64-linux-android/release/pocketusb-engine app/src/main/jniLibs/arm64-v8a/libpocketusb.so
           cp native/target/armv7-linux-androideabi/release/pocketusb-engine app/src/main/jniLibs/armeabi-v7a/libpocketusb.so
+          cp native/target/aarch64-linux-android/release/pocketusb-windows app/src/main/jniLibs/arm64-v8a/libpocketusb_windows.so
+          cp native/target/armv7-linux-androideabi/release/pocketusb-windows app/src/main/jniLibs/armeabi-v7a/libpocketusb_windows.so
       - run: gradle :app:testDebugUnitTest :app:assembleDebug --stacktrace
       - name: Verify packaged engine
         run: |
           for abi in arm64-v8a armeabi-v7a; do
-            unzip -p app/build/outputs/apk/debug/app-debug.apk "lib/$abi/libpocketusb.so" > /dev/null
+            for binary in libpocketusb.so libpocketusb_windows.so; do
+              unzip -p app/build/outputs/apk/debug/app-universal-debug.apk "lib/$abi/$binary" > /dev/null
+              unzip -p "app/build/outputs/apk/debug/app-$abi-debug.apk" "lib/$abi/$binary" > /dev/null
+            done
           done
       - uses: actions/upload-artifact@v4
         with:
           name: PocketUSB-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: app/build/outputs/apk/debug/app-*-debug.apk

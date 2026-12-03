@@ -6,18 +6,21 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
+import android.os.BatteryManager
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.LocaleList
 import android.os.StatFs
+import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.Settings
 import android.text.InputType
@@ -41,6 +44,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.CancellationException
+import io.pocketusb.app.DriveScreens.CreateKind
 
 class MainActivity : Activity() {
     private enum class Page { HOME, LIBRARY, USB, SETTINGS, CREATE, DISK, DIAGNOSIS, WELCOME, SETUP, ABOUT }
@@ -90,7 +95,7 @@ class MainActivity : Activity() {
     private var origin = Page.LIBRARY
     private var diagnosisOrigin = Page.HOME
     private var phone: Phone? = null
-    private var form = DriveScreens.CreateForm(false, "")
+    private var form = DriveScreens.CreateForm(CreateKind.REGULAR, "")
     private var disk: File? = null
     private var directory = "/"
     private var contents: ImageBridge.Contents? = null
@@ -103,6 +108,8 @@ class MainActivity : Activity() {
     private var bySize = false
     private var busy = false
     private var refreshing = false
+    private var requestedUsb = emptyList<RootEngine.Device>()
+    private var usbRecoveryAttempted = false
     private lateinit var frame: FrameLayout
     private lateinit var scroll: ScrollView
     private lateinit var nav: LinearLayout
@@ -110,12 +117,17 @@ class MainActivity : Activity() {
     private lateinit var progressBox: LinearLayout
     private lateinit var progressText: TextView
     private lateinit var progressBar: ProgressBar
+    private lateinit var windowsSpace: TextView
+    private lateinit var windowsCancel: TextView
+    private var windowsActive = false
+    private val windowsListener: (WindowsMediaService.Status?) -> Unit = ::showWindowsStatus
     private val scrollPositions = mutableMapOf<Page, Int>()
     private var updateScreen: (() -> Unit)? = null
 
     private val ticker = object : Runnable {
         override fun run() {
-            if (prefs.getBoolean("autoRefresh", true) && page in listOf(Page.HOME, Page.USB, Page.LIBRARY)) refresh()
+            if (requestedUsb.isNotEmpty() ||
+                (prefs.getBoolean("autoRefresh", true) && page in listOf(Page.HOME, Page.USB, Page.LIBRARY))) refresh()
             handler.postDelayed(this, 8000)
         }
     }
@@ -161,6 +173,12 @@ class MainActivity : Activity() {
             indeterminateTintList = ColorStateList.valueOf(ui.accent)
         }
         progressBox.addView(progressBar, LinearLayout.LayoutParams(-1, ui.dp(7)).apply { topMargin = ui.dp(8) })
+        windowsSpace = ui.label("", 12, ui.muted)
+        windowsCancel = ui.button(getString(R.string.cancel), PocketUI.Kind.PLAIN, WindowsMediaService::cancel)
+        windowsSpace.visibility = View.GONE
+        windowsCancel.visibility = View.GONE
+        ui.add(progressBox, windowsSpace, 5)
+        ui.add(progressBox, windowsCancel, 4)
         progressBox.visibility = View.GONE
         root.addView(progressBox)
         frame = FrameLayout(this)
@@ -182,8 +200,10 @@ class MainActivity : Activity() {
         filter = savedInstanceState?.getInt("filter") ?: 0
         bySize = savedInstanceState?.getBoolean("bySize") ?: false
         savedInstanceState?.getBundle("form")?.let { saved ->
-            form = DriveScreens.CreateForm(saved.getBoolean("ventoy"), saved.getString("name").orEmpty(),
-                saved.getString("size") ?: "8")
+            val kind = saved.getString("kind")?.let(CreateKind::valueOf)
+                ?: if (saved.getBoolean("ventoy")) CreateKind.VENTOY else CreateKind.REGULAR
+            form = DriveScreens.CreateForm(kind, saved.getString("name").orEmpty(),
+                saved.getString("size") ?: if (kind == CreateKind.WINDOWS) "" else "8")
             saved.getString("iso")?.let {
                 form.iso = ImageBridge.Pick(Uri.parse(it), saved.getString("isoName").orEmpty(),
                     saved.getLong("isoSize", -1).takeIf { length -> length >= 0 })
@@ -222,7 +242,7 @@ class MainActivity : Activity() {
         outState.putInt("filter", filter)
         outState.putBoolean("bySize", bySize)
         outState.putBundle("form", Bundle().apply {
-            putBoolean("ventoy", form.ventoy)
+            putString("kind", form.kind.name)
             putString("name", form.name)
             putString("size", form.size)
             putString("iso", form.iso?.uri?.toString())
@@ -247,6 +267,16 @@ class MainActivity : Activity() {
         refresh()
         handler.removeCallbacks(ticker)
         handler.postDelayed(ticker, 8000)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        WindowsMediaService.listener = windowsListener
+    }
+
+    override fun onStop() {
+        if (WindowsMediaService.listener === windowsListener) WindowsMediaService.listener = null
+        super.onStop()
     }
 
     override fun onPause() {
@@ -313,13 +343,15 @@ class MainActivity : Activity() {
             Page.ABOUT -> about(root)
             Page.DISK -> diskPage(root)
             Page.CREATE -> screens.create(root, form, phone?.free, ::pickImage,
-                { openDocument(REQUEST_ISO, "*/*") }, ::createImage)
+                { openDocument(REQUEST_ISO, "*/*") }, ::chooseBootMethod,
+                { setBootMethod(CreateKind.VENTOY, null) }, ::createImage)
         }
         drawNav()
         if (motion != 0 && ValueAnimator.areAnimatorsEnabled()) {
-            scroll.alpha = 0.35f
-            scroll.translationX = ui.dp(22).toFloat() * motion
-            scroll.animate().alpha(1f).translationX(0f).setDuration(220)
+            scroll.alpha = 0f
+            scroll.translationX = ui.dp(14).toFloat() * motion
+            scroll.translationY = ui.dp(8).toFloat()
+            scroll.animate().alpha(1f).translationX(0f).translationY(0f).setDuration(280)
                 .setInterpolator(DecelerateInterpolator()).start()
         }
         val restoreY = scrollPositions[page] ?: 0
@@ -368,8 +400,10 @@ class MainActivity : Activity() {
 
     private fun home(root: LinearLayout) = with(ui) {
         title(root, getString(R.string.home_title), getString(R.string.home_subtitle))
-        add(root, choice(getString(R.string.regular_drive), getString(R.string.regular_drive_summary), R.drawable.pu_drive, true) { startCreate(false) }, 24)
-        add(root, choice(getString(R.string.bootable_ventoy), getString(R.string.bootable_ventoy_summary), R.drawable.pu_disc) { startCreate(true) }, 10)
+        add(root, choice(getString(R.string.regular_drive), getString(R.string.regular_drive_summary), R.drawable.pu_drive, true) { startCreate(CreateKind.REGULAR) }, 24)
+        add(root, choice(getString(R.string.bootable_drive), getString(R.string.bootable_drive_summary), R.drawable.pu_disc) {
+            startCreate(CreateKind.AUTO)
+        }, 10)
         val status = column()
         add(root, status, 6)
         updateScreen = {
@@ -440,7 +474,7 @@ class MainActivity : Activity() {
                 files.isEmpty() -> {
                     add(box, label(if (current.images.isEmpty()) getString(R.string.no_drives) else getString(R.string.no_results), 16, ink, true))
                     if (current.images.isEmpty()) {
-                        add(box, button(getString(R.string.create_drive), PocketUI.Kind.PLAIN) { startCreate(false) }, 8)
+                        add(box, button(getString(R.string.create_drive), PocketUI.Kind.PLAIN) { startCreate(CreateKind.REGULAR) }, 8)
                         add(box, button(getString(R.string.pick_existing_image), action = ::pickImage), 4)
                     }
                 }
@@ -492,7 +526,7 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(dp(size), dp(size))
             scaleType = ImageView.ScaleType.FIT_CENTER
             setImageResource(if (light) R.drawable.pocket_logo_light else R.drawable.pocket_logo)
-            setSurface(this, if (light) soft else getColor(R.color.pocket_background), size / 4)
+            setSurface(this, if (light) soft else getColor(R.color.pocket_background), size / 6)
             clipToOutline = true
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
@@ -571,6 +605,18 @@ class MainActivity : Activity() {
         weight(identity, info, 12)
         add(card, identity)
         add(card, label(getString(R.string.about_description), 14, muted), 13)
+
+        val warning = column()
+        setSurface(warning, amberSoft, 16)
+        padding(warning, 16, 15)
+        add(root, warning, 18)
+        add(warning, label(getString(R.string.about_warning_title), 17, amber, true))
+        add(warning, label(getString(R.string.about_warning_body), 14, ink), 9)
+
+        add(root, choice(getString(R.string.about_github), getString(R.string.about_github_summary), R.drawable.pu_folder_open) {
+            val link = Intent(Intent.ACTION_VIEW, Uri.parse(getString(R.string.about_github_url)))
+            runCatching { startActivity(link) }.onFailure { toast(getString(R.string.about_github_unavailable)) }
+        }, 12)
 
         section(root, getString(R.string.drive_storage))
         val location = panel(root)
@@ -732,20 +778,22 @@ class MainActivity : Activity() {
         val image = disk ?: return@with
         val attached = active(image)
         val iso = image.extension.equals("iso", true)
+        val raw = ImageBridge.isRaw(this@MainActivity, image)
         title(root, image.nameWithoutExtension, "${image.extension.uppercase(Locale.ROOT)} · ${formatBytes(image.length())}")
         if (attached != null) {
             val block = panel(root, 18)
             add(block, label(getString(R.string.connected_by_usb), 16, ink, true))
             add(block, label(getString(R.string.eject_for_file_access, modeLabel(attached.mode)), 14, muted), 6)
             add(block, button(getString(R.string.eject_from_usb), action = { eject(attached) }), 14)
+            help(block, getString(R.string.usb_missing_on_host), getString(R.string.usb_missing_on_host_details))
         } else {
             add(root, button(getString(R.string.connect_by_usb), PocketUI.Kind.PRIMARY, action = {
-                if (phone?.online == true) screens.modePicker(image) { mode -> attach(image, mode) }
+                if (phone?.online == true) screens.modePicker(image, raw) { mode -> attach(image, mode) }
                 else toast(getString(R.string.usb_diagnostics_hint))
             }), 17)
         }
 
-        if (!iso && attached == null) {
+        if (!iso && !raw && attached == null) {
             val data = contents
             if (data != null) {
                 screens.stats(root, data)
@@ -767,19 +815,49 @@ class MainActivity : Activity() {
                 add(root, button(getString(R.string.add_file)) { pickForDisk(Target(image, directory)) }, 8)
                 val listing = panel(root, 12)
                 if (data.entries.isEmpty()) add(listing, label(getString(R.string.no_files), 14, muted))
-                data.entries.forEachIndexed { index, entry ->
-                    if (index > 0) divider(listing)
-                    add(listing, item(entry.name, if (entry.directory) getString(R.string.folder) else formatBytes(entry.size),
-                        if (entry.directory) R.drawable.pu_folder_open else R.drawable.pu_file) {
-                        if (entry.directory) loadDisk(pathInside(directory, entry.name))
-                        else fileMenu(Target(image, directory, entry))
-                    })
+                if (data.entries.isNotEmpty()) {
+                    val pageSize = 10
+                    var first = 0
+                    val rows = column()
+                    if (data.entries.size > pageSize) {
+                        val navigation = row()
+                        val previous = iconAction(R.drawable.pu_back, getString(R.string.files_previous)) {}
+                        val next = iconAction(R.drawable.pu_forward, getString(R.string.files_next)) {}
+                        val range = label("", 13, muted).apply { gravity = Gravity.CENTER }
+                        navigation.addView(previous)
+                        weight(navigation, range)
+                        navigation.addView(next)
+                        add(listing, navigation)
+                        fun updateNavigation() {
+                            range.text = getString(R.string.files_range, first + 1,
+                                (first + pageSize).coerceAtMost(data.entries.size), data.entries.size)
+                            previous.isEnabled = first > 0
+                            next.isEnabled = first + pageSize < data.entries.size
+                            previous.alpha = if (previous.isEnabled) 1f else 0.4f
+                            next.alpha = if (next.isEnabled) 1f else 0.4f
+                        }
+                        previous.setOnClickListener {
+                            first -= pageSize
+                            updateNavigation()
+                            showFilePage(rows, data.entries, first, pageSize, image)
+                        }
+                        next.setOnClickListener {
+                            first += pageSize
+                            updateNavigation()
+                            showFilePage(rows, data.entries, first, pageSize, image)
+                        }
+                        updateNavigation()
+                    }
+                    add(listing, rows)
+                    showFilePage(rows, data.entries, first, pageSize, image)
                 }
             } else {
                 val block = panel(root, 16)
                 add(block, label(diskError ?: getString(R.string.opening_drive_contents), 14, muted))
                 if (diskError != null) add(block, button(getString(R.string.retry), PocketUI.Kind.PLAIN) { loadDisk(directory) }, 6)
             }
+        } else if (raw && attached == null) {
+            help(root, getString(R.string.linux_raw_usb), getString(R.string.raw_disk_help))
         } else if (iso) {
             val block = panel(root, 16)
             help(block, getString(R.string.what_is_iso), getString(R.string.iso_explanation))
@@ -787,7 +865,7 @@ class MainActivity : Activity() {
 
         screens.fileInfo(root, image, attached != null, checksum = { hash(image) })
         if (attached == null) {
-            add(root, button(getString(R.string.remove_from_list)) {
+            if (image.parentFile != folder || !image.extension.equals("img", true)) add(root, button(getString(R.string.remove_from_list)) {
                 forgetImage(image)
             }, 14)
             if (image.parentFile == folder && image.extension.equals("img", true)) {
@@ -800,7 +878,22 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun showFilePage(rows: LinearLayout, entries: List<ImageBridge.Entry>,
+        first: Int, pageSize: Int, image: File) = with(ui) {
+        rows.removeAllViews()
+        entries.subList(first, (first + pageSize).coerceAtMost(entries.size)).forEachIndexed { index, entry ->
+            if (index > 0) divider(rows)
+            add(rows, item(entry.name, if (entry.directory) getString(R.string.folder) else formatBytes(entry.size),
+                if (entry.directory) R.drawable.pu_folder_open else R.drawable.pu_file) {
+                if (entry.directory) loadDisk(pathInside(directory, entry.name))
+                else fileMenu(Target(image, directory, entry))
+            })
+        }
+    }
+
     private fun forgetImage(image: File) {
+        ImageBridge.recordRaw(this, image, false)
+        DriveDocuments.refresh(this)
         val paths = prefs.getStringSet("paths", emptySet()).orEmpty() - image.path
         prefs.edit().putStringSet("paths", paths).apply()
         phone = phone?.let { state -> state.copy(images = state.images.filterNot { it.file == image }) }
@@ -809,22 +902,84 @@ class MainActivity : Activity() {
         refresh()
     }
 
-    private fun startCreate(ventoy: Boolean) {
+    private fun startCreate(kind: CreateKind) {
+        if (busy) return toast(getString(R.string.operation_busy))
         if (!hasFiles()) return
         origin = page
-        form = DriveScreens.CreateForm(ventoy, if (ventoy) "Ventoy" else getString(R.string.default_drive_name))
+        val name = when (kind) {
+            CreateKind.REGULAR -> getString(R.string.default_drive_name)
+            CreateKind.VENTOY -> "Ventoy"
+            CreateKind.WINDOWS -> "Windows USB"
+            CreateKind.RAW, CreateKind.AUTO, CreateKind.OPTICAL -> getString(R.string.default_boot_drive_name)
+        }
+        form = DriveScreens.CreateForm(kind, name)
         go(Page.CREATE)
     }
 
+    private fun chooseBootMethod() = with(ui) {
+        val iso = form.iso
+        val methods = when {
+            iso == null -> listOf(CreateKind.AUTO, CreateKind.VENTOY)
+            iso.name.endsWith(".img", true) -> listOf(CreateKind.RAW)
+            else -> listOf(CreateKind.WINDOWS, CreateKind.RAW, CreateKind.VENTOY, CreateKind.OPTICAL)
+        }
+        showSheet(getString(R.string.boot_method)) { dialog, sheet ->
+            for (method in methods) {
+                add(sheet, button(getString(screens.methodLabel(method)),
+                    if (method == form.kind) PocketUI.Kind.PRIMARY else PocketUI.Kind.TONAL) {
+                    dialog.dismiss()
+                    setBootMethod(method, iso)
+                }, 7)
+            }
+        }
+    }
+
+    private fun setBootMethod(method: CreateKind, image: ImageBridge.Pick?) {
+        val previous = form
+        val ventoySize = image?.size?.let {
+            ((it + 64L * 1024 * 1024) / Fat32.GIB + 1).coerceIn(8, 200).toString()
+        } ?: "8"
+        val size = when {
+            method == previous.kind && previous.iso?.uri == image?.uri -> previous.size
+            method == CreateKind.WINDOWS -> ""
+            else -> ventoySize
+        }
+        form = previous.copy(kind = method, size = size, iso = image)
+        drawPage()
+    }
+
     private fun createImage() {
+        if (busy) return toast(getString(R.string.operation_busy))
+        val iso = form.iso
+        if (form.kind == CreateKind.AUTO) {
+            if (iso == null) openDocument(REQUEST_ISO, "*/*") else chooseBootMethod()
+            return
+        }
+        if (form.kind == CreateKind.OPTICAL) {
+            if (iso != null) importImage(iso.uri, optical = true)
+            return
+        }
         val name = form.name.trim().let { if (it.endsWith(".img", true)) it.dropLast(4) else it }
         val size = form.size.toIntOrNull()
-        val ventoy = form.ventoy
-        val iso = form.iso
+        val ventoy = form.kind == CreateKind.VENTOY
         if (!name.matches(Regex("[\\p{L}\\p{N} _.-]{1,64}")) || name.startsWith('.') || name.endsWith('.') || name.endsWith(' ')) {
             return toast(getString(R.string.invalid_drive_name))
         }
-        if (size == null || size !in 1..128) return toast(getString(R.string.invalid_drive_size))
+        val raw = form.kind == CreateKind.RAW
+        if (form.kind == CreateKind.WINDOWS || raw) {
+            if (iso == null) return toast(getString(if (raw) R.string.raw_iso_hint else R.string.windows_iso_hint))
+            if (!raw && form.size.isNotBlank() && (size == null || size !in 1..200)) {
+                return toast(getString(R.string.invalid_drive_size))
+            }
+            WindowsMediaService.start(this, WindowsMediaService.Request(iso, name, if (raw) 0 else size ?: 0, raw))
+            if (Build.VERSION.SDK_INT >= 33 && !prefs.getBoolean("windowsNotificationAsked", false) &&
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                prefs.edit().putBoolean("windowsNotificationAsked", true).apply()
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_WINDOWS_NOTIFICATION)
+            }
+            return
+        }
+        if (size == null || size !in 1..200) return toast(getString(R.string.invalid_drive_size))
         val total = size * Fat32.GIB
         if (iso?.size != null && iso.size >= total - 64L * 1024 * 1024) {
             return toast(getString(R.string.drive_too_small))
@@ -844,15 +999,67 @@ class MainActivity : Activity() {
                     }
                 } else Fat32.create(stage, size)
                 Files.move(stage.toPath(), image.toPath())
+                ImageBridge.recordRaw(this, image, false)
                 remember(image)
                 image
             } finally {
                 stage.delete()
             }
         }) { created ->
+            DriveDocuments.refresh(this)
             origin = Page.LIBRARY
             openDisk(created, from = Page.LIBRARY)
             toast(if (ventoy) getString(R.string.ventoy_drive_ready) else getString(R.string.drive_created))
+        }
+    }
+
+    private fun showWindowsStatus(status: WindowsMediaService.Status?) {
+        if (isFinishing || isDestroyed || status == null) return
+        val result = status.result
+        if (result != null) {
+            if (windowsActive) {
+                windowsActive = false
+                busy = false
+                progressBox.visibility = View.GONE
+                windowsSpace.visibility = View.GONE
+                windowsCancel.visibility = View.GONE
+            }
+            WindowsMediaService.consumeResult()
+            result.fold(
+                onSuccess = { created ->
+                    remember(created)
+                    DriveDocuments.refresh(this)
+                    openDisk(created, from = Page.LIBRARY)
+                    toast(getString(if (status.raw) R.string.raw_ready else R.string.windows_ready))
+                },
+                onFailure = {
+                    if (it is CancellationException) toast(getString(if (status.raw) R.string.raw_cancelled else R.string.windows_cancelled))
+                    else errorSheet(it)
+                },
+            )
+            return
+        }
+        windowsActive = true
+        busy = true
+        progressBox.visibility = View.VISIBLE
+        windowsCancel.visibility = View.VISIBLE
+        windowsCancel.isEnabled = !status.cancelling
+        windowsSpace.visibility = if (status.imageBytes > 0) View.VISIBLE else View.GONE
+        windowsSpace.text = if (status.raw) getString(R.string.raw_size_value, formatBytes(status.imageBytes))
+            else getString(R.string.windows_space_value, formatBytes(status.imageBytes), formatBytes(status.temporaryBytes))
+        progressBar.isIndeterminate = status.total == 0L || status.cancelling
+        progressBar.progress = status.percent
+        val label = WindowsMediaService.statusLabel(this, status)
+        val elapsed = (SystemClock.elapsedRealtime() - status.started).coerceAtLeast(1)
+        val rate = (1000.0 * status.bytes / elapsed).toLong()
+        progressText.text = when {
+            status.bytes <= 0 || status.cancelling -> label
+            status.total <= 0 || rate <= 0 -> getString(R.string.windows_bytes_done, label, formatBytes(status.bytes))
+            else -> {
+                val eta = ((status.total - status.bytes).coerceAtLeast(0) / rate).coerceAtMost(359999)
+                getString(R.string.windows_progress, label, status.percent, formatBytes(status.bytes), formatBytes(status.total),
+                    formatBytes(rate), getString(R.string.windows_eta, eta / 60, eta % 60))
+            }
         }
     }
 
@@ -869,7 +1076,7 @@ class MainActivity : Activity() {
 
     private fun loadDisk(path: String) {
         val image = disk ?: return
-        if (active(image) != null) return
+        if (active(image) != null || ImageBridge.isRaw(this, image)) return
         task(getString(R.string.reading_drive), { ImageBridge.list(safeImage(image), path) }, onError = { error ->
             val previous = contents
             if (previous == null) {
@@ -993,9 +1200,10 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun changeUsb(label: String, change: (List<RootEngine.Device>) -> List<RootEngine.Device>) {
+    private fun changeUsb(label: String, recovering: Boolean = false,
+        change: (List<RootEngine.Device>) -> List<RootEngine.Device>) {
         task(label, {
-            val devices = change(RootEngine.active(abi))
+            val devices = change(RootEngine.active(abi).ifEmpty { requestedUsb })
             devices.forEach { safeImage(File(it.path)) }
             val trace = RootEngine.set(abi, devices)
             devices to trace
@@ -1004,6 +1212,11 @@ class MainActivity : Activity() {
             errorSheet(error)
             refresh()
         }) { (devices, trace) ->
+            requestedUsb = devices
+            if (!recovering) {
+                usbRecoveryAttempted = false
+                if (devices.isNotEmpty()) handler.postDelayed({ refresh() }, 1500)
+            }
             phone = phone?.copy(online = true, devices = devices)
             appendLog(trace.takeLast(8000))
             contents = null
@@ -1101,13 +1314,23 @@ class MainActivity : Activity() {
                 if (isDestroyed) return@runOnUiThread
                 val previous = phone
                 phone = snapshot
+                if (!busy && requestedUsb.isNotEmpty()) {
+                    val plugged = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                        ?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
+                    if (plugged != BatteryManager.BATTERY_PLUGGED_USB) usbRecoveryAttempted = false
+                    else if (snapshot.online && snapshot.devices.isEmpty() && !usbRecoveryAttempted) {
+                        usbRecoveryAttempted = true
+                        changeUsb(getString(R.string.connecting_usb), recovering = true) { requestedUsb }
+                        return@runOnUiThread
+                    }
+                }
                 if (snapshot != previous) {
                     if (snapshot.error != null && snapshot.error != previous?.error) appendLog(snapshot.error)
                     updateScreen?.invoke()
                     if (page == Page.DISK && !busy && disk != null && active(disk!!) != null) {
                         contents = null
                         drawPage()
-                    } else if (page == Page.DISK && !busy && previous == null &&
+                    } else if (page == Page.DISK && !busy && (previous == null || previous.devices.isNotEmpty()) &&
                         disk?.extension.equals("img", true) && contents == null) loadDisk(directory)
                 }
             }
@@ -1125,7 +1348,8 @@ class MainActivity : Activity() {
 
     private fun scan(): List<Image> {
         if (!fileAccessAllowed()) return emptyList()
-        return prefs.getStringSet("paths", emptySet()).orEmpty().map(::File)
+        val managed = folder.listFiles().orEmpty().filter { !it.isHidden && it.extension.equals("img", true) && it.canonicalFile == it.absoluteFile }
+        return (managed + prefs.getStringSet("paths", emptySet()).orEmpty().map(::File))
             .mapNotNull { file -> runCatching { safeImage(file) }.getOrNull() }
             .filterNot { it.name.startsWith(".") }
             .distinctBy { it.path }
@@ -1214,10 +1438,15 @@ class MainActivity : Activity() {
             REQUEST_IMAGE -> importImage(uri)
             REQUEST_ISO -> {
                 runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-                task(getString(R.string.reading_iso), { ImageBridge.picked(this, uri) }) { picked ->
-                    if (!picked.name.endsWith(".iso", true)) return@task toast(getString(R.string.pick_iso_file))
-                    form.iso = picked
-                    drawPage()
+                task(getString(R.string.reading_iso), {
+                    val picked = ImageBridge.picked(this, uri)
+                    val supported = picked.name.substringAfterLast('.', "").lowercase(Locale.ROOT) in setOf("img", "iso")
+                    val method = if (supported) runCatching { ImageBridge.inspect(this, picked) }.getOrNull() else null
+                    Triple(picked, supported, method)
+                }) { (picked, supported, method) ->
+                    if (!supported) return@task toast(getString(R.string.choose_img_or_iso))
+                    val chosen = method.takeIf { picked.name.endsWith(".iso", true) || it == CreateKind.RAW }
+                    setBootMethod(chosen ?: CreateKind.AUTO, picked)
                 }
             }
             REQUEST_PUT -> if (target != null) put(target, uri)
@@ -1238,7 +1467,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun importImage(uri: Uri) {
+    private fun importImage(uri: Uri, optical: Boolean = false) {
         task(getString(R.string.adding_image), {
             val id = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull()
             if (uri.authority == "com.android.externalstorage.documents" && id?.startsWith("primary:") == true) {
@@ -1265,7 +1494,10 @@ class MainActivity : Activity() {
                     stage.delete()
                 }
             }
-        }) { openDisk(it, from = Page.LIBRARY) }
+        }) {
+            openDisk(it, from = Page.LIBRARY)
+            if (optical) toast(getString(R.string.optical_ready))
+        }
     }
 
     private fun <T> task(
@@ -1312,7 +1544,40 @@ class MainActivity : Activity() {
 
     private fun friendly(error: Throwable): String {
         val message = error.message.orEmpty()
+        val detail = message.lineSequence().firstOrNull {
+            ("WINDOWS_" in it || "RAW_" in it) && "_HELPER_EXIT" !in it
+        }.orEmpty()
+        val code = Regex("(?:WINDOWS|RAW)_[A-Z_]+").find(detail)?.value
         return when {
+            code == "WINDOWS_NOT_INSTALLER" -> getString(R.string.windows_not_installer)
+            code == "RAW_NO_DISK_LAYOUT" || code == "RAW_BAD_IMAGE" -> getString(R.string.raw_bad_image)
+            code == "RAW_SOURCE_CHANGED" -> getString(R.string.image_input_incomplete)
+            code == "RAW_VERIFY" -> getString(R.string.raw_verify_failed)
+            code == "WINDOWS_NAME_EXISTS" -> getString(R.string.drive_name_exists)
+            code == "WINDOWS_NO_SPACE" || ("_HELPER_EXIT" in message &&
+                message.contains("no space left", ignoreCase = true)) -> {
+                val bytes = Regex("WINDOWS_NO_SPACE: (\\d+)").find(detail)?.groupValues?.get(1)?.toLongOrNull()
+                if (bytes == null) getString(R.string.not_enough_phone_storage)
+                else getString(R.string.windows_storage_required, formatBytes(bytes))
+            }
+            code == "WINDOWS_SIZE_TOO_SMALL" -> {
+                val needed = Regex("WINDOWS_SIZE_TOO_SMALL: (\\d+)").find(detail)?.groupValues?.get(1)
+                if (needed == null) getString(R.string.drive_too_small)
+                else getString(R.string.windows_size_minimum, needed)
+            }
+            code == "WINDOWS_MISSING" -> getString(R.string.windows_missing, detail.substringAfter("WINDOWS_MISSING: ").take(150))
+            code == "WINDOWS_NOT_X64" -> getString(R.string.windows_wrong_arch)
+            code == "WINDOWS_ESD_TOO_LARGE" -> getString(R.string.windows_esd_too_large)
+            code == "WINDOWS_WIM_RESOURCE_TOO_LARGE" -> getString(R.string.windows_wim_resource_too_large)
+            code == "WINDOWS_FILE_TOO_LARGE" -> getString(R.string.windows_file_too_large, detail.substringAfter("WINDOWS_FILE_TOO_LARGE: ").take(150))
+            code in setOf("WINDOWS_WIM_SPLIT", "WINDOWS_SWM_SET", "WINDOWS_WIM_HEADER") -> getString(R.string.windows_wim_failed)
+            code in setOf("WINDOWS_BAD_ISO", "WINDOWS_BAD_EFI", "WINDOWS_BAD_BCD", "WINDOWS_ISO_TREE_LIMIT",
+                "WINDOWS_ISO_UNSUPPORTED_LAYOUT", "WINDOWS_DUPLICATE_PATH", "WINDOWS_AMBIGUOUS_INSTALL") ->
+                getString(R.string.windows_bad_iso)
+            code == "WINDOWS_VERIFY" -> getString(R.string.windows_verify_failed)
+            code == "WINDOWS_HELPER_MISSING" -> getString(R.string.windows_helper_missing)
+            "RAW_HELPER_EXIT" in message -> getString(R.string.raw_failed)
+            "WINDOWS_HELPER_EXIT" in message && "IMAGE_" !in message -> getString(R.string.windows_failed)
             "IMAGE_USB_ACTIVE" in message -> getString(R.string.image_usb_active)
             "IMAGE_USB_UNKNOWN" in message -> getString(R.string.image_usb_unknown)
             "IMAGE_UNSUPPORTED" in message || "IMAGE_BAD_PARTITION" in message -> getString(R.string.image_unsupported)
@@ -1393,5 +1658,6 @@ class MainActivity : Activity() {
         const val REQUEST_ISO = 79
         const val REQUEST_PUT = 80
         const val REQUEST_EXPORT = 81
+        const val REQUEST_WINDOWS_NOTIFICATION = 82
     }
 }

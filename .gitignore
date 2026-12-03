@@ -2,6 +2,9 @@
 .gradle/
 .kotlin/
 .tools/
+__pycache__/
+*.pyc
+CODEX.md
 **/build/
 native/target/
 app/src/main/jniLibs/

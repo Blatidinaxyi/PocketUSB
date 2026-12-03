@@ -20,7 +20,7 @@ use fstool::{
 const SECTOR: u64 = 512;
 const DATA_LBA: u64 = 2048;
 const EFI_SECTORS: u64 = 65536;
-const FAT_MAX_FILE: u64 = u32::MAX as u64;
+pub(crate) const FAT_MAX_FILE: u64 = u32::MAX as u64;
 
 struct FileSectors {
     file: File,
@@ -140,6 +140,25 @@ impl ImageVolume {
         Ok(())
     }
 
+    // The entire new image is discarded on failure. Avoid a free-space scan,
+    // per-file sync, and replacement recovery for each installer file.
+    pub(crate) fn put_new(&mut self, path: &str, input: &mut dyn Read, len: u64) -> Result<()> {
+        validate_item(path)?;
+        ensure!(len <= FAT_MAX_FILE, "IMAGE_FAT_LIMIT");
+        ensure!(!self.0.exists(path)?, "IMAGE_FILE_EXISTS");
+        self.transfer_file(path, input, len, false)
+    }
+
+    pub(crate) fn mkdir_new(&mut self, path: &str) -> Result<()> {
+        validate_item(path)?;
+        self.0.create_dir(path)?;
+        Ok(())
+    }
+
+    pub(crate) fn sync(&mut self) -> Result<()> {
+        Ok(self.0.flush()?)
+    }
+
     pub fn put(
         &mut self, path: &str, input: &mut dyn Read, bytes: u64, mut backup: Option<&mut File>,
     ) -> Result<()> {
@@ -183,6 +202,12 @@ impl ImageVolume {
     }
 
     fn write_file(&mut self, path: &str, input: &mut dyn Read, len: u64, exists: bool) -> Result<()> {
+        let transfer = self.transfer_file(path, input, len, exists);
+        let flush = self.0.flush();
+        transfer.and_then(|_| flush.map_err(Into::into))
+    }
+
+    fn transfer_file(&mut self, path: &str, input: &mut dyn Read, len: u64, exists: bool) -> Result<()> {
         let mut file = if exists { self.0.open_file(path)? } else { self.0.create_file(path)? };
         let mut buffer = vec![0; 1024 * 1024];
         let mut left = len;
@@ -199,12 +224,12 @@ impl ImageVolume {
         })();
         // Publish the length of data written even after a short input so cleanup can identify
         // and release clusters added during this attempt.
-        let flush = file.flush(&mut self.0).and_then(|_| self.0.flush());
+        let flush = file.flush(&mut self.0);
         transfer.and_then(|_| flush.map_err(Into::into))
     }
 }
 
-fn validate_path(path: &str) -> Result<()> {
+pub(crate) fn validate_path(path: &str) -> Result<()> {
     ensure!(path.starts_with('/') && path.len() <= 4096, "IMAGE_INVALID_NAME");
     if path != "/" {
         for segment in path[1..].split('/') {
@@ -225,7 +250,7 @@ fn validate_item(path: &str) -> Result<()> {
     validate_path(path)
 }
 
-struct FormatFile(File, u64);
+pub(crate) struct FormatFile(pub File, pub u64);
 
 impl Read for FormatFile {
     fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> { self.0.read(dst) }
@@ -252,12 +277,45 @@ fn partition(slot: &mut [u8], boot: bool, kind: u8, start: u64, sectors: u64) {
     slot[12..16].copy_from_slice(&(sectors as u32).to_le_bytes());
 }
 
+pub(crate) fn partition_windows(file: &File, size: u64) -> Result<()> {
+    use fstool::part::{Gpt, Partition, PartitionKind, PartitionTable, gpt};
+    let meta = file.metadata()?;
+    ensure!(meta.is_file() && meta.len() == 0, "WINDOWS_EXPECTED_NEW_IMAGE");
+    ensure!((1 << 30..=200 << 30).contains(&size) && size.is_multiple_of(1 << 30),
+        "WINDOWS_SIZE");
+    file.set_len(size)?;
+    let sectors = size / SECTOR - DATA_LBA - gpt::ENTRIES_LBAS - 1;
+    // Microsoft's basic-data type keeps the setup volume accessible in WinPE.
+    // UEFI removable-media boot uses the standard fallback path on its FAT volume.
+    let mut part = Partition::new(DATA_LBA, sectors, PartitionKind::MicrosoftBasicData);
+    part.name = Some("Windows Setup".to_owned());
+    Gpt::build(vec![part])?.write(&mut FormatFile(file.try_clone()?, size))?;
+    Ok(())
+}
+
+pub(crate) fn format_windows(file: &File) -> Result<()> {
+    use fstool::fs::fat::{FatKind, FormatOpts, Volume};
+    let size = file.metadata()?.len();
+    let mut disk = FormatFile(file.try_clone()?, size);
+    let table = fstool::part::Gpt::read(&mut disk)?;
+    let [part] = table.partitions.as_slice() else { bail!("WINDOWS_BAD_GPT"); };
+    let opts = FormatOpts {
+        kind: Some(FatKind::Fat32),
+        volume_id: u32::from_le_bytes(table.disk_guid.as_bytes()[..4].try_into()?),
+        label: *b"WINSETUP   ",
+        ..Default::default()
+    };
+    let sectors = FileSectors { file: file.try_clone()?, start: 0, size };
+    Volume::<_, 4096>::format_at(sectors, part.start_lba, part.size_lba, &opts)?.flush()?;
+    Ok(())
+}
+
 /// Reproduce the MBR layout from Ventoy v1.1.18's installer in a new image.
 /// Payloads are the release's boot sector, post-MBR core, and VTOYEFI partition.
 pub fn create_ventoy(file: File, size: u64, id: [u8; 16], payloads: &mut dyn Read) -> Result<()> {
     let meta = file.metadata()?;
     ensure!(meta.is_file() && meta.len() == 0, "VENTOY_EXPECTED_NEW_IMAGE");
-    ensure!((1 << 30..=128 << 30).contains(&size) && size.is_multiple_of(1 << 30), "VENTOY_SIZE");
+    ensure!((1 << 30..=200 << 30).contains(&size) && size.is_multiple_of(1 << 30), "VENTOY_SIZE");
     let mut boot = [0u8; 512];
     payloads.read_exact(&mut boot)?;
     let end = size / SECTOR;

@@ -6,8 +6,16 @@ android {
         applicationId = "io.pocketusb.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 9
-        versionName = "0.7-alpha"
+        versionCode = 10
+        versionName = "0.8-alpha"
+    }
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = true
+        }
     }
     packaging { jniLibs.useLegacyPackaging = true }
     sourceSets["test"].java.srcDir("../tests")

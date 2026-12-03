@@ -6,8 +6,17 @@ license = "GPL-3.0-only"
 [dependencies]
 libc = "0.2"
 anyhow = "1"
-fstool = { version = "=0.5.0", default-features = false, features = ["std", "exfat"] }
+fstool = { version = "=0.5.0", default-features = false, features = ["std", "exfat", "iso9660"] }
 cap-std = "4"
-rustix = { version = "1.1.3", features = ["fs","process","thread"] }
+rustix = { version = "1.1.3", features = ["fs","net","process","thread"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
+sha2 = "0.10.9"
+
+[features]
+media-native = []
+
+[[bin]]
+name = "pocketusb-windows"
+path = "src/bin/pocketusb-windows.rs"
+required-features = ["media-native"]

@@ -16,7 +16,7 @@ object Fat32 {
     private fun ByteBuffer.ascii(offset: Int, text: String) { text.toByteArray(Charsets.US_ASCII).forEachIndexed { i,b -> put(offset+i,b) } }
     private fun ByteBuffer.signature() { put(510, 0x55); put(511, 0xAA.toByte()) }
     fun create(file: File, gib: Int) {
-        require(gib in 1..128) { "Допустимый размер: 1–128 ГиБ" }
+        require(gib in 1..200) { "Допустимый размер: 1–200 ГиБ" }
         require(file.isFile && file.length() == 0L) { "Нужен новый пустой обычный файл" }
         val sectors = gib * GIB / 512
         val total = sectors - START

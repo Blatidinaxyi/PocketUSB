@@ -40,7 +40,18 @@ fn usb_controller() -> Result<Option<String>> {
     let bound = fs::read_to_string(format!("{GADGET_ROOT}/UDC"))
         .context("Cannot read the currently bound USB controller")?;
     let id = bound.trim();
-    Ok((!id.is_empty()).then(|| id.to_owned()))
+    if !id.is_empty() {
+        return Ok(Some(id.to_owned()));
+    }
+
+    // AOSP can leave UDC unbound in charge-only mode. Only infer the
+    // controller when the kernel exposes a single unambiguous choice.
+    let mut controllers = fs::read_dir("/sys/class/udc")?;
+    let only = controllers.next().transpose()?;
+    if controllers.next().transpose()?.is_some() {
+        return Ok(None);
+    }
+    Ok(only.and_then(|entry| entry.file_name().into_string().ok()))
 }
 
 #[cfg(target_os = "linux")]
@@ -156,9 +167,10 @@ fn handle_set_mass_storage_request(request: &SetMassStorageRequest) -> Result<()
         warn!("No gadget HAL process found: {GADGET_HAL_PROCESS}*");
     }
 
-    let Some(controller) = usb_controller()? else {
+    let controller = usb_controller()?;
+    if !request.devices.is_empty() && controller.is_none() {
         bail!("Cannot determine ID of USB controller");
-    };
+    }
 
     debug!("Disassociating gadget config from controller");
     let previous = fs::read_to_string(format!("{GADGET_ROOT}/UDC"))?;
@@ -209,8 +221,13 @@ fn handle_set_mass_storage_request(request: &SetMassStorageRequest) -> Result<()
         }
     }
 
-    debug!("Applying config to USB controller: {controller:?}");
-    gadget.set_controller(Some(&controller))
+    // With no remaining function the kernel cannot bind the configuration.
+    // Leave charge-only mode unbound after ejecting the last drive.
+    if !gadget.configs()?.is_empty() {
+        debug!("Applying config to USB controller: {controller:?}");
+        gadget.set_controller(controller.as_deref())?;
+    }
+    Ok(())
     };
     if let Err(err) = apply() {
         let cleanup = gadget.delete_config(config_name);
@@ -230,6 +247,11 @@ fn handle_get_mass_storage_request() -> Result<Vec<ActiveMassStorageDevice>> {
     let gadget = UsbGadget::new(GADGET_ROOT, CONFIGS_NAME)?;
     let function_name = detect_function_name(&gadget)?;
     let mut devices = vec![];
+    if gadget.configs()?.get(OsStr::new(CONFIG_NAME)) != Some(&function_name)
+        || fs::read_to_string(format!("{GADGET_ROOT}/UDC"))?.trim().is_empty()
+    {
+        return Ok(devices);
+    }
 
     if let Some(function) = gadget.open_mass_storage_function(&function_name)? {
         for lun in function.luns()? {

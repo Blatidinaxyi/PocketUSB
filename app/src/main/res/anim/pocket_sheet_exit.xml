@@ -1,4 +1,5 @@
-<set xmlns:android="http://schemas.android.com/apk/res/android" android:duration="150">
-    <translate android:fromYDelta="0%" android:toYDelta="10%" />
+<set xmlns:android="http://schemas.android.com/apk/res/android" android:duration="200"
+    android:interpolator="@android:interpolator/accelerate_quad">
+    <translate android:fromYDelta="0%" android:toYDelta="18%" />
     <alpha android:fromAlpha="1" android:toAlpha="0" />
 </set>

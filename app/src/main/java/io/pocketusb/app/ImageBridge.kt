@@ -1,15 +1,33 @@
 package io.pocketusb.app
 
 import android.content.Context
+import android.net.LocalSocket
+import android.net.LocalSocketAddress
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.TimeUnit
+import java.nio.file.Files
+import java.util.concurrent.FutureTask
 import kotlin.concurrent.thread
 
 internal object ImageBridge {
+    private const val RAW_IMAGES = "rawImages"
+
+    fun isRaw(context: Context, image: File): Boolean =
+        context.getSharedPreferences("images", Context.MODE_PRIVATE).getStringSet(RAW_IMAGES, emptySet())
+            .orEmpty().contains(image.absolutePath)
+
+    fun recordRaw(context: Context, image: File, raw: Boolean) {
+        val prefs = context.getSharedPreferences("images", Context.MODE_PRIVATE)
+        val paths = prefs.getStringSet(RAW_IMAGES, emptySet()).orEmpty()
+        val updated = if (raw) paths + image.absolutePath else paths - image.absolutePath
+        if (updated != paths) prefs.edit().putStringSet(RAW_IMAGES, updated).apply()
+    }
+
     data class Entry(val name: String, val directory: Boolean, val size: Long)
     data class Contents(val format: String, val total: Long, val free: Long, val entries: List<Entry>)
     data class Pick(val uri: Uri, val name: String, val size: Long?)
@@ -27,6 +45,53 @@ internal object ImageBridge {
         return Pick(uri, name, size)
     }
 
+    fun inspect(context: Context, source: Pick): DriveScreens.CreateKind? {
+        val helper = File(context.applicationInfo.nativeLibraryDir, "libpocketusb_windows.so")
+        if (!helper.canExecute()) return null
+        return context.contentResolver.openAssetFileDescriptor(source.uri, "r")?.use { asset ->
+            val fd = asset.parcelFileDescriptor
+            val stat = fd.statSize
+            if (stat <= 0 || asset.startOffset != 0L ||
+                (asset.declaredLength >= 0 && asset.declaredLength != stat)) return null
+            val work = Files.createTempDirectory(context.cacheDir.toPath(), "probe-").toFile()
+            val socket = File(work, "in")
+            try {
+                val child = ProcessBuilder(helper.path, "--inspect-socket", socket.path,
+                    android.os.Process.myPid().toString()).start()
+                try {
+                    child.outputStream.close()
+                    val response = FutureTask {
+                        child.inputStream.bufferedReader().use { input ->
+                            if (input.readLine() != "FD") return@FutureTask null
+                            sendDescriptor(socket, fd)
+                            input.readLine()
+                        }
+                    }
+                    thread(isDaemon = true) { response.run() }
+                    if (!child.waitFor(12, TimeUnit.SECONDS) || child.exitValue() != 0) return null
+                    val kind = response.get(1, TimeUnit.SECONDS) ?: return null
+                    DriveScreens.CreateKind.entries.firstOrNull { it.name == kind }
+                } finally {
+                    if (child.isAlive) child.destroyForcibly()
+                    child.errorStream.close()
+                }
+            } finally {
+                socket.delete()
+                work.delete()
+            }
+        }
+    }
+
+    fun sendDescriptor(path: File, source: ParcelFileDescriptor) {
+        LocalSocket().use { socket ->
+            socket.connect(LocalSocketAddress(path.path, LocalSocketAddress.Namespace.FILESYSTEM))
+            check(socket.peerCredentials.uid == android.os.Process.myUid()) { "WINDOWS_ISO_DESCRIPTOR" }
+            socket.setFileDescriptorsForSend(arrayOf(source.fileDescriptor))
+            socket.outputStream.write(1)
+            socket.setFileDescriptorsForSend(null)
+        }
+    }
+
     fun list(image: File, folder: String): Contents = call(listOf("image-list", image.path, folder)) { output ->
         output.bufferedReader().use { reader ->
             val (format, total, free) = checkNotNull(reader.readLine()) { "Флешка не ответила" }.split(' ')
@@ -39,6 +104,9 @@ internal object ImageBridge {
             Contents(format, total.toLong(), free.toLong(), entries)
         }
     }
+
+    fun putFile(context: Context, image: File, path: String, source: File, replace: Boolean) =
+        put(context, image, path, Pick(Uri.fromFile(source), source.name, source.length()), replace) { _, _ -> }
 
     fun newFolder(image: File, path: String) = command("image-mkdir", image, path)
 
